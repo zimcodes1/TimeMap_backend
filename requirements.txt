@@ -210,7 +210,7 @@ python-dotenv==1.2.4
     # via backend (pyproject.toml)
 pytokens==0.4.1
     # via black
-pyyaml==5.4.1
+pyyaml==6.0.1
     # via drf-spectacular
 referencing==0.37.0
     # via
