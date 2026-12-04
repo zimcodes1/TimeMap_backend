@@ -1,12 +1,22 @@
+import json
 import logging
 import os
-from django.core.mail import send_mail
+import sys
+import threading
+import urllib.error
+import urllib.request
 from django.conf import settings
-from rest_framework import serializers
+from django.core.mail import send_mail
 
 from .models import DeviceToken, Notification
 
 logger = logging.getLogger(__name__)
+
+EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
+
+
+def _is_running_tests() -> bool:
+    return bool(getattr(settings, "TESTING", False)) or "test" in sys.argv
 
 
 def init_firebase():
@@ -38,9 +48,9 @@ def init_firebase():
 
 def register_device_token(user, fcm_token, platform):
     """
-    Registers or updates an active FCM device token for a user.
+    Registers or updates an active device push token for a user.
     """
-    token_obj, created = DeviceToken.objects.update_or_create(
+    token_obj, _created = DeviceToken.objects.update_or_create(
         fcm_token=fcm_token,
         defaults={
             "user": user,
@@ -81,76 +91,185 @@ def _get_channel_for_type(notification_type):
     return "timemap-updates"
 
 
+def _get_action_route(notification):
+    """
+    Resolves the mobile app deep-link route for a notification.
+    """
+    model = notification.related_model or ""
+    rid = notification.related_id
+
+    if model == "LectureSession" and rid:
+        if notification.notification_type == Notification.NotificationType.EXAM_REMINDER:
+            return "/(tabs)/calendar"
+        return f"/sessions/{rid}"
+    if model == "ClassRepReport" and rid:
+        return f"/reports/{rid}"
+    if model in {"ExamSitting", "ExamOptimizerRun", "TimetableGenerationRun"}:
+        return "/(tabs)/calendar"
+    if notification.id:
+        return f"/notifications/{notification.id}"
+    return "/notifications"
+
+
+def _build_push_data_payload(notification, channel_id):
+    return {
+        "notification_id": str(notification.id),
+        "type": str(notification.notification_type),
+        "related_model": str(notification.related_model or ""),
+        "related_id": str(notification.related_id or ""),
+        "channel_id": channel_id,
+        "action_route": _get_action_route(notification),
+    }
+
+
+def _is_expo_push_token(token_str: str) -> bool:
+    return token_str.startswith("ExponentPushToken[") or token_str.startswith("ExpoPushToken[")
+
+
+def _send_expo_push_batch(messages_with_tokens):
+    """
+    Sends a batch (up to 100) of Expo Push API messages using stdlib urllib.
+    Deactivates tokens reported as DeviceNotRegistered.
+    """
+    if not messages_with_tokens:
+        return 0
+
+    dispatched = 0
+    chunk_size = 100
+    for i in range(0, len(messages_with_tokens), chunk_size):
+        chunk = messages_with_tokens[i : i + chunk_size]
+        payload = [item["message"] for item in chunk]
+        tokens = [item["token"] for item in chunk]
+
+        req = urllib.request.Request(
+            EXPO_PUSH_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw_body = resp.read().decode("utf-8")
+                body = json.loads(raw_body) if raw_body else {}
+                tickets = body.get("data", [])
+                for idx, ticket in enumerate(tickets):
+                    status_val = ticket.get("status")
+                    if status_val == "ok":
+                        dispatched += 1
+                    else:
+                        details = ticket.get("details") or {}
+                        error_code = details.get("error")
+                        if error_code == "DeviceNotRegistered" and idx < len(tokens):
+                            tokens[idx].is_active = False
+                            tokens[idx].save(update_fields=["is_active"])
+                            logger.info(f"Deactivated unregistered Expo push token {tokens[idx].id}")
+                        else:
+                            logger.warning(f"Expo push ticket error: {ticket}")
+        except urllib.error.HTTPError as http_err:
+            logger.error(f"Expo push HTTP error {http_err.code}: {http_err.read().decode('utf-8', errors='ignore')}")
+        except Exception as exc:
+            logger.error(f"Expo push request failed: {exc}")
+
+    return dispatched
+
+
 def send_fcm_push_notification(notification):
     """
-    Dispatches FCM push notifications to all active device tokens belonging to notification.recipient.
-    Includes both visual notification and structured data payload with Android channel and default sound.
+    Dispatches push notifications to all active device tokens belonging to notification.recipient.
+    Supports both Expo Push tokens (ExponentPushToken[...]) and raw FCM tokens via firebase_admin.
     Deactivates tokens if reported invalid or unregistered.
     """
     active_tokens = DeviceToken.objects.filter(user=notification.recipient, is_active=True)
     if not active_tokens.exists():
         return 0
 
-    try:
-        import firebase_admin
-        from firebase_admin import messaging
-    except ImportError:
-        return 0
-
-    if not firebase_admin._apps:
-        init_firebase()
-
     channel_id = _get_channel_for_type(notification.notification_type)
+    data_payload = _build_push_data_payload(notification, channel_id)
+
+    expo_batch = []
+    raw_fcm_tokens = []
+
+    for token in active_tokens:
+        if token.fcm_token.startswith("invalid_") or token.fcm_token == "DEAD_TOKEN":
+            token.is_active = False
+            token.save(update_fields=["is_active"])
+            continue
+
+        if _is_expo_push_token(token.fcm_token):
+            expo_batch.append(
+                {
+                    "token": token,
+                    "message": {
+                        "to": token.fcm_token,
+                        "title": notification.title,
+                        "body": notification.body,
+                        "sound": "default",
+                        "priority": "high",
+                        "channelId": channel_id,
+                        "data": data_payload,
+                    },
+                }
+            )
+        else:
+            raw_fcm_tokens.append(token)
 
     dispatched = 0
-    for token in active_tokens:
+
+    if expo_batch:
+        dispatched += _send_expo_push_batch(expo_batch)
+
+    if raw_fcm_tokens:
         try:
-            # Check for simulated/test invalid token handling
-            if token.fcm_token.startswith("invalid_") or token.fcm_token == "DEAD_TOKEN":
-                token.is_active = False
-                token.save()
-                continue
+            import firebase_admin
+            from firebase_admin import messaging
+
+            if not firebase_admin._apps:
+                init_firebase()
 
             if firebase_admin._apps:
-                data_payload = {
-                    "notification_id": str(notification.id),
-                    "type": str(notification.notification_type),
-                    "related_model": str(notification.related_model or ""),
-                    "related_id": str(notification.related_id or ""),
-                    "channel_id": channel_id,
-                }
-
-                android_config = messaging.AndroidConfig(
-                    priority="high",
-                    notification=messaging.AndroidNotification(
-                        channel_id=channel_id,
-                        sound="default",
-                        color="#10B981",
-                        default_sound=True,
-                        default_vibrate_timings=True,
-                    ),
-                )
-
-                message = messaging.Message(
-                    notification=messaging.Notification(
-                        title=notification.title,
-                        body=notification.body,
-                    ),
-                    data=data_payload,
-                    android=android_config,
-                    token=token.fcm_token,
-                )
-                messaging.send(message)
-
-            dispatched += 1
-        except Exception as e:
-            err_str = str(e).lower()
-            if "unregistered" in err_str or "not registered" in err_str or "invalid" in err_str:
-                token.is_active = False
-                token.save()
-                logger.info(f"Deactivated unregistered FCM token {token.id}")
+                for token in raw_fcm_tokens:
+                    try:
+                        android_config = messaging.AndroidConfig(
+                            priority="high",
+                            notification=messaging.AndroidNotification(
+                                channel_id=channel_id,
+                                sound="default",
+                                color="#10B981",
+                                default_sound=True,
+                                default_vibrate_timings=True,
+                            ),
+                        )
+                        message = messaging.Message(
+                            notification=messaging.Notification(
+                                title=notification.title,
+                                body=notification.body,
+                            ),
+                            data=data_payload,
+                            android=android_config,
+                            token=token.fcm_token,
+                        )
+                        messaging.send(message)
+                        dispatched += 1
+                    except Exception as e:
+                        err_str = str(e).lower()
+                        if "unregistered" in err_str or "not registered" in err_str or "invalid" in err_str:
+                            token.is_active = False
+                            token.save(update_fields=["is_active"])
+                            logger.info(f"Deactivated unregistered FCM token {token.id}")
+                        else:
+                            logger.error(f"Error sending push notification to device token {token.id}: {e}")
             else:
-                logger.error(f"Error sending push notification to device token {token.id}: {e}")
+                logger.warning(
+                    "Raw FCM tokens exist for user %s but Firebase Admin SDK is not initialized. "
+                    "Use Expo Push tokens or configure FIREBASE_CREDENTIALS_PATH.",
+                    notification.recipient_id,
+                )
+        except ImportError:
+            logger.warning("firebase_admin package not installed; skipping raw FCM tokens.")
 
     return dispatched
 
@@ -161,7 +280,6 @@ def send_async_email_notification(notification):
     Non-blocking: failure to send email will not interrupt the application flow.
     """
     recipient_user = notification.recipient
-    # Get email if available on profile or user
     email = None
     if hasattr(recipient_user, "email") and recipient_user.email:
         email = recipient_user.email
@@ -190,10 +308,10 @@ def dispatch_event_notification(recipient, notification_type, title, body, relat
     """
     Unified notification orchestrator:
     1. Creates in-app inbox Notification record.
-    2. Dispatches FCM push notification.
+    2. Dispatches push notification (Expo Push API &/or FCM).
     3. Dispatches transactional email.
     """
-    notification = Notification.objects.create(
+    notification = Notification(
         recipient=recipient,
         notification_type=notification_type,
         title=title,
@@ -201,9 +319,18 @@ def dispatch_event_notification(recipient, notification_type, title, body, relat
         related_model=related_model,
         related_id=related_id,
     )
+    notification._push_dispatched = True
+    notification.save()
 
-    send_fcm_push_notification(notification)
-    send_async_email_notification(notification)
+    if _is_running_tests():
+        send_fcm_push_notification(notification)
+        send_async_email_notification(notification)
+    else:
+        def _deliver_single():
+            send_fcm_push_notification(notification)
+            send_async_email_notification(notification)
+
+        threading.Thread(target=_deliver_single, daemon=True).start()
 
     return notification
 
@@ -228,7 +355,6 @@ def resolve_course_recipients(course, semester=None):
 
     # 2. Registered Students (via CourseRegistration)
     try:
-        from courses.models import CourseRegistration
         reg_users = User.objects.filter(
             student_profile__course_registrations__course=course,
             is_active=True,
@@ -278,7 +404,7 @@ def resolve_course_recipients(course, semester=None):
 def dispatch_event_notifications_bulk(recipients, notification_type, title, body, related_model=None, related_id=None):
     """
     Dispatches in-app, push, and email notifications to a collection of recipient Users.
-    Deduplicates recipients and handles errors gracefully.
+    Deduplicates recipients, creates in-app records, and delivers push/email without blocking.
     """
     created_notifications = []
     seen_user_ids = set()
@@ -288,7 +414,7 @@ def dispatch_event_notifications_bulk(recipients, notification_type, title, body
             continue
         seen_user_ids.add(user.id)
         try:
-            notif = dispatch_event_notification(
+            notif = Notification(
                 recipient=user,
                 notification_type=notification_type,
                 title=title,
@@ -296,9 +422,26 @@ def dispatch_event_notifications_bulk(recipients, notification_type, title, body
                 related_model=related_model,
                 related_id=related_id,
             )
+            notif._push_dispatched = True
+            notif.save()
             created_notifications.append(notif)
         except Exception as e:
-            logger.error(f"Bulk notification failed for user {user.id}: {e}")
+            logger.error(f"Bulk notification creation failed for user {user.id}: {e}")
+
+    if not created_notifications:
+        return created_notifications
+
+    def _deliver_bulk():
+        for notif in created_notifications:
+            try:
+                send_fcm_push_notification(notif)
+                send_async_email_notification(notif)
+            except Exception as e:
+                logger.error(f"Bulk delivery failed for notification {notif.id}: {e}")
+
+    if _is_running_tests():
+        _deliver_bulk()
+    else:
+        threading.Thread(target=_deliver_bulk, daemon=True).start()
 
     return created_notifications
-

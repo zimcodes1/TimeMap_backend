@@ -7,6 +7,10 @@ class NotificationsConfig(AppConfig):
 
     def ready(self):
         try:
+            from . import signals  # noqa: F401
+        except Exception:
+            pass
+        try:
             from .services import init_firebase
             init_firebase()
         except Exception:
