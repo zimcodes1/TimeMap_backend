@@ -1,5 +1,6 @@
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
+from django.db.models import Q
 from hierarchy.models import Department, Faculty, School
 
 
@@ -141,6 +142,15 @@ class AdminOfficer(models.Model):
         Department, null=True, blank=True, on_delete=models.SET_NULL, related_name="lecturer_admins"
     )
     is_exam_officer = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["scope_department"],
+                condition=Q(level="department", is_exam_officer=True),
+                name="unique_department_exam_officer",
+            ),
+        ]
 
     def save(self, *args, **kwargs):
         if self.staff_id:

@@ -1,10 +1,16 @@
-from datetime import date
+from datetime import date, timedelta
 
 from accounts.models import AdminOfficer, Student, User
 from courses.models import Course, CourseRegistration
+from django.utils import timezone
 from hierarchy.models import Department, Faculty, School
 from rest_framework.test import APITestCase
-from scheduling.models import AcademicSession, GenerationScopePermission, Semester
+from scheduling.models import (
+    AcademicSession,
+    ExamOptimizerRun,
+    GenerationScopePermission,
+    Semester,
+)
 from venues.models import Venue
 
 
@@ -134,6 +140,116 @@ class ExamOptimizerRunWorkflowTests(APITestCase):
             "semester": self.semester.id, "scope_type": "school", "scope_id": self.school.id,
         })
         self.assertEqual(display.status_code, 200)
+
+    def test_published_exam_actions_update_timetable_and_check_effective_overrides(self):
+        first_date = timezone.localdate() + timedelta(days=1)
+        second_date = timezone.localdate() + timedelta(days=2)
+        shifted_date = timezone.localdate() + timedelta(days=5)
+        final_date = timezone.localdate() + timedelta(days=6)
+        exam_run = ExamOptimizerRun.objects.create(
+            semester=self.semester,
+            scope_type="department",
+            scope_id=self.department.id,
+            status=ExamOptimizerRun.Status.PUBLISHED,
+            events=[
+                {
+                    "course_id": self.course.id,
+                    "course_code": self.course.code,
+                    "course_title": self.course.title,
+                    "course_level": self.course.level,
+                    "date": first_date.isoformat(),
+                    "start_time": "09:00:00",
+                    "end_time": "11:00:00",
+                    "venues": [{"venue_id": self.venue.id, "venue_name": self.venue.name}],
+                },
+                {
+                    "course_id": self.course.id,
+                    "course_code": self.course.code,
+                    "course_title": self.course.title,
+                    "course_level": self.course.level,
+                    "date": second_date.isoformat(),
+                    "start_time": "09:00:00",
+                    "end_time": "11:00:00",
+                    "venues": [{"venue_id": self.venue.id, "venue_name": self.venue.name}],
+                },
+            ],
+        )
+        self.client.force_authenticate(self.department_admin_user)
+
+        first_shift = self.client.post(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/shift-exam/",
+            {
+                "course_id": self.course.id,
+                "original_date": first_date.isoformat(),
+                "new_date": shifted_date.isoformat(),
+                "new_start_time": "09:00",
+                "new_end_time": "11:00",
+            },
+            format="json",
+        )
+        self.assertEqual(first_shift.status_code, 200, first_shift.data)
+
+        second_shift = self.client.post(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/shift-exam/",
+            {
+                "course_id": self.course.id,
+                "original_date": second_date.isoformat(),
+                "new_date": shifted_date.isoformat(),
+                "new_start_time": "09:00",
+                "new_end_time": "11:00",
+            },
+            format="json",
+        )
+        self.assertEqual(second_shift.status_code, 400)
+        self.assertTrue(second_shift.data["conflicts"])
+
+        second_shift = self.client.post(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/shift-exam/",
+            {
+                "course_id": self.course.id,
+                "original_date": second_date.isoformat(),
+                "new_date": final_date.isoformat(),
+                "new_start_time": "09:00",
+                "new_end_time": "11:00",
+            },
+            format="json",
+        )
+        self.assertEqual(second_shift.status_code, 200, second_shift.data)
+
+        run_detail = self.client.get(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/"
+        )
+        self.assertEqual(run_detail.status_code, 200)
+        self.assertEqual(run_detail.data["events"][0]["date"], shifted_date.isoformat())
+        self.assertEqual(run_detail.data["events"][0]["original_date"], first_date.isoformat())
+        self.assertEqual(run_detail.data["events"][0]["status"], "shifted")
+
+        timetable = self.client.get(
+            "/api/scheduling/exam-optimizer/timetable/",
+            {
+                "semester": self.semester.id,
+                "scope_type": "department",
+                "scope_id": self.department.id,
+            },
+        )
+        self.assertEqual(timetable.status_code, 200)
+        self.assertEqual(timetable.data["events"][0]["date"], shifted_date.isoformat())
+
+        cancelled = self.client.post(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/cancel-exam/",
+            {
+                "course_id": self.course.id,
+                "original_date": second_date.isoformat(),
+                "reason": "Venue unavailable",
+            },
+            format="json",
+        )
+        self.assertEqual(cancelled.status_code, 200, cancelled.data)
+        self.assertEqual(cancelled.data["scheduled_date"], final_date.isoformat())
+        run_detail = self.client.get(
+            f"/api/scheduling/exam-optimizer/runs/{exam_run.id}/"
+        )
+        self.assertEqual(run_detail.data["events"][1]["status"], "cancelled")
 
     def test_faculty_admin_can_generate_when_no_faculty_exam_officer_is_assigned(self):
         self.client.force_authenticate(self.faculty_admin_user)

@@ -1,4 +1,5 @@
 from django.contrib.auth import authenticate
+from django.db import transaction
 from hierarchy.models import Department, Faculty, Program, School
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -182,13 +183,21 @@ class StudentProfileSerializer(serializers.ModelSerializer):
 
 class LecturerProfileSerializer(serializers.ModelSerializer):
     user = UserSerializer(read_only=True)
+    is_exam_officer = serializers.BooleanField(required=False, default=False)
 
     class Meta:
         model = LecturerStaff
-        fields = ("id", "user", "staff_id", "full_name", "department", "email")
+        fields = ("id", "user", "staff_id", "full_name", "department", "email", "is_exam_officer")
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
+        admin_profile = getattr(instance.user, "admin_profile", None)
+        data["is_exam_officer"] = bool(
+            admin_profile
+            and admin_profile.is_exam_officer
+            and admin_profile.level == "department"
+            and admin_profile.scope_department_id == instance.department_id
+        )
         if instance.department:
             data["department_id"] = instance.department.id
             data["department"] = instance.department.name
@@ -219,6 +228,25 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"staff_id": f"Staff ID or identifier '{staff_clean}' is already registered."})
 
         department = attrs.get("department") if "department" in attrs else (instance.department if instance else None)
+        is_exam_officer = attrs.get("is_exam_officer", False)
+
+        if is_exam_officer and not department:
+            raise serializers.ValidationError({"department": "An exam officer must be assigned to a department."})
+
+        if is_exam_officer and request and request.user and request.user.is_authenticated:
+            requester = request.user
+            is_root_admin = requester.is_superuser or (
+                requester.is_staff and not hasattr(requester, "admin_profile")
+            )
+            is_department_admin = (
+                requester.role == User.Role.ADMIN
+                and hasattr(requester, "admin_profile")
+                and requester.admin_profile.level == AdminOfficer.Level.DEPARTMENT
+            )
+            if not (is_root_admin or is_department_admin):
+                raise serializers.ValidationError({
+                    "is_exam_officer": "Only a department administrator can designate a department exam officer."
+                })
 
         if request and request.user and request.user.is_authenticated:
             req_user = request.user
@@ -231,10 +259,55 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
             if not allowed_depts.filter(id=department.id).exists():
                 raise serializers.ValidationError({"department": "You do not have permission to assign lecturers to this department."})
 
+        if is_exam_officer and instance:
+            existing_admin = getattr(instance.user, "admin_profile", None)
+            if existing_admin and (
+                existing_admin.level != AdminOfficer.Level.DEPARTMENT
+                or existing_admin.scope_department_id != department.id
+            ):
+                raise serializers.ValidationError({"is_exam_officer": "Only department staff can be designated as a department exam officer."})
+
 
         return attrs
 
+    @staticmethod
+    def _sync_exam_officer(lecturer, is_exam_officer):
+        user = lecturer.user
+        admin_profile = getattr(user, "admin_profile", None)
+        if is_exam_officer:
+            AdminOfficer.objects.filter(
+                level=AdminOfficer.Level.DEPARTMENT,
+                scope_department=lecturer.department,
+                is_exam_officer=True,
+            ).exclude(user=user).update(is_exam_officer=False)
+
+            if admin_profile is None:
+                admin_profile = AdminOfficer(user=user)
+            admin_profile.staff_id = lecturer.staff_id
+            admin_profile.full_name = lecturer.full_name
+            admin_profile.email = lecturer.email
+            admin_profile.level = AdminOfficer.Level.DEPARTMENT
+            admin_profile.scope_department = lecturer.department
+            admin_profile.scope_faculty = None
+            admin_profile.scope_school = None
+            admin_profile.is_lecturer = True
+            admin_profile.lecturer_department = lecturer.department
+            admin_profile.is_exam_officer = True
+            admin_profile.save()
+            if user.role != User.Role.ADMIN:
+                user.role = User.Role.ADMIN
+                user.save(update_fields=["role"])
+        elif (
+            admin_profile
+            and admin_profile.level == AdminOfficer.Level.DEPARTMENT
+            and admin_profile.is_exam_officer
+        ):
+            admin_profile.is_exam_officer = False
+            admin_profile.save(update_fields=["is_exam_officer"])
+
+    @transaction.atomic
     def create(self, validated_data):
+        is_exam_officer = validated_data.pop("is_exam_officer", False)
         staff_id = validated_data.get("staff_id", "").strip().upper()
         user, created = User.objects.get_or_create(
             identifier=staff_id,
@@ -249,14 +322,20 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
             user.save()
 
         lecturer = LecturerStaff.objects.create(user=user, **validated_data)
+        if is_exam_officer:
+            self._sync_exam_officer(lecturer, True)
         return lecturer
 
     def update(self, instance, validated_data):
+        is_exam_officer = validated_data.pop("is_exam_officer", None)
         staff_id = validated_data.get("staff_id")
         if staff_id and instance.user.identifier != staff_id.strip().upper():
             instance.user.identifier = staff_id.strip().upper()
             instance.user.save()
-        lecturer = super().update(instance, validated_data)
+        with transaction.atomic():
+            lecturer = super().update(instance, validated_data)
+            if is_exam_officer is not None:
+                self._sync_exam_officer(lecturer, is_exam_officer)
         if hasattr(lecturer.user, "admin_profile"):
             admin_prof = lecturer.user.admin_profile
             admin_prof.full_name = lecturer.full_name
@@ -457,6 +536,7 @@ class AdminProfileSerializer(serializers.ModelSerializer):
 
         return attrs
 
+    @transaction.atomic
     def create(self, validated_data):
         staff_id = validated_data.get("staff_id", "").strip().upper()
         user, created = User.objects.get_or_create(
@@ -470,6 +550,13 @@ class AdminProfileSerializer(serializers.ModelSerializer):
         if created:
             user.set_password(DEFAULT_NEW_USER_PASSWORD)
             user.save()
+
+        if validated_data.get("is_exam_officer") and validated_data.get("level") == AdminOfficer.Level.DEPARTMENT:
+            AdminOfficer.objects.filter(
+                level=AdminOfficer.Level.DEPARTMENT,
+                scope_department=validated_data.get("scope_department"),
+                is_exam_officer=True,
+            ).update(is_exam_officer=False)
 
         admin_officer = AdminOfficer.objects.create(user=user, **validated_data)
 
@@ -487,11 +574,22 @@ class AdminProfileSerializer(serializers.ModelSerializer):
 
         return admin_officer
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         staff_id = validated_data.get("staff_id")
         if staff_id and instance.user.identifier != staff_id.strip().upper():
             instance.user.identifier = staff_id.strip().upper()
             instance.user.save()
+
+        is_exam_officer = validated_data.get("is_exam_officer", instance.is_exam_officer)
+        target_level = validated_data.get("level", instance.level)
+        target_department = validated_data.get("scope_department", instance.scope_department)
+        if is_exam_officer and target_level == AdminOfficer.Level.DEPARTMENT and target_department:
+            AdminOfficer.objects.filter(
+                level=AdminOfficer.Level.DEPARTMENT,
+                scope_department=target_department,
+                is_exam_officer=True,
+            ).exclude(pk=instance.pk).update(is_exam_officer=False)
 
         admin_officer = super().update(instance, validated_data)
 

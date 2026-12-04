@@ -25,8 +25,9 @@ from rest_framework.response import Response
 import datetime
 from .models import (
     AcademicSession,
-    ExamSitting,
     ExamOptimizerRun,
+    ExamScheduleOverride,
+    ExamSitting,
     FacultyExamPeriod,
     GenerationScopePermission,
     LectureSession,
@@ -973,6 +974,13 @@ class ExamSittingViewSet(viewsets.ModelViewSet):
         results = []
         seen_course_dates = set()
 
+        # Build override map for all relevant published runs
+        run_ids = [r.id for r in candidate_runs]
+        override_map = {}
+        if run_ids:
+            for ov in ExamScheduleOverride.objects.filter(run_id__in=run_ids):
+                override_map[(ov.run_id, ov.course_id, str(ov.original_date))] = ov
+
         for run in candidate_runs:
             events = run.events or []
             for ev in events:
@@ -983,16 +991,31 @@ class ExamSittingViewSet(viewsets.ModelViewSet):
                 ev_date = ev.get("date")
                 if not ev_date:
                     continue
-                if date_param and ev_date != date_param:
+
+                # Apply override if present
+                override = override_map.get((run.id, c_id, str(ev_date)))
+                if override and override.action == ExamScheduleOverride.ActionType.CANCELLED:
+                    continue  # Exam cancelled — skip entirely
+
+                effective_date = ev_date
+                effective_start = ev.get("start_time", "09:00:00")[:5]
+                effective_end = ev.get("end_time", "12:00:00")[:5]
+                effective_status = "scheduled"
+
+                if override and override.action == ExamScheduleOverride.ActionType.SHIFTED:
+                    effective_date = str(override.new_date)
+                    effective_start = override.new_start_time.strftime("%H:%M")
+                    effective_end = override.new_end_time.strftime("%H:%M")
+                    effective_status = "shifted"
+
+                if date_param and effective_date != date_param:
                     continue
-                if start_date_param and ev_date < start_date_param:
+                if start_date_param and effective_date < start_date_param:
                     continue
-                if end_date_param and ev_date > end_date_param:
+                if end_date_param and effective_date > end_date_param:
                     continue
 
-                start_time_str = ev.get("start_time", "09:00:00")[:5]
-                end_time_str = ev.get("end_time", "12:00:00")[:5]
-                dedup_key = (c_id, ev_date, start_time_str)
+                dedup_key = (c_id, effective_date, effective_start)
                 if dedup_key in seen_course_dates:
                     continue
                 seen_course_dates.add(dedup_key)
@@ -1029,14 +1052,14 @@ class ExamSittingViewSet(viewsets.ModelViewSet):
                         "building": primary_venue_building,
                     },
                     "venues": venues_list,
-                    "date": ev_date,
-                    "start_time": start_time_str,
-                    "end_time": end_time_str,
+                    "date": effective_date,
+                    "start_time": effective_start,
+                    "end_time": effective_end,
                     "duration_minutes": ev.get("duration_minutes") or 120,
                     "exam_type": ev.get("exam_type", "written"),
                     "session_type": "exam",
                     "student_count": ev.get("student_count", 0),
-                    "status": "scheduled",
+                    "status": effective_status,
                     "is_exam": True,
                 })
 
@@ -1222,7 +1245,7 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
         events = []
         diagnostics = {}
         if run:
-            events = run.events
+            events = self._effective_events(run)
             diagnostics = run.diagnostics
         elif scope_type == "school":
             # If no school-wide run exists, aggregate published runs across faculties of this school
@@ -1233,7 +1256,7 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
                 scope_id__in=Faculty.objects.filter(school=semester.session.school).values_list("id", flat=True)
             )
             for fr in faculty_runs:
-                events.extend(fr.events)
+                events.extend(self._effective_events(fr))
             if events:
                 diagnostics = {"scheduled": len(events), "aggregated_faculties": faculty_runs.count()}
 
@@ -1287,6 +1310,32 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
         return Response(self._serialize_run(run), status=201)
 
     @staticmethod
+    def _effective_events(run):
+        overrides = {
+            (override.course_id, str(override.original_date)): override
+            for override in ExamScheduleOverride.objects.filter(run=run)
+        }
+        events = []
+        for event in run.events or []:
+            effective_event = dict(event)
+            original_date = str(event.get("date", ""))
+            effective_event["original_date"] = original_date
+            override = overrides.get((event.get("course_id"), original_date))
+            if override is None:
+                effective_event["status"] = "scheduled"
+            elif override.action == ExamScheduleOverride.ActionType.CANCELLED:
+                effective_event["status"] = "cancelled"
+            else:
+                effective_event.update(
+                    date=str(override.new_date),
+                    start_time=override.new_start_time.strftime("%H:%M:%S"),
+                    end_time=override.new_end_time.strftime("%H:%M:%S"),
+                    status="shifted",
+                )
+            events.append(effective_event)
+        return events
+
+    @staticmethod
     def _serialize_run(run):
         scope_name = ""
         from hierarchy.models import Department, Faculty, School
@@ -1312,7 +1361,7 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             "scope_id": run.scope_id,
             "scope_name": scope_name,
             "status": run.status,
-            "events": run.events,
+            "events": ExamOptimizerViewSet._effective_events(run),
             "diagnostics": run.diagnostics,
             "metrics": run.metrics,
             "created_at": run.created_at,
@@ -1434,6 +1483,348 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             logging.getLogger(__name__).error(f"Failed to dispatch exam publish notification: {e}")
 
         return Response(self._serialize_run(run))
+
+    @action(detail=False, methods=["post"], url_path=r"runs/(?P<run_id>[^/.]+)/shift-exam")
+    def shift_exam(self, request, run_id=None):
+        """
+        Shift a single exam event within a published run to a new date/time.
+        Venue is NOT changeable — only date and time can be shifted.
+        Requires: course_id, original_date, new_date, new_start_time, new_end_time.
+        Optional: reason.
+        """
+        run, error = self._get_run(request, run_id)
+        if error:
+            return error
+        if run.status != ExamOptimizerRun.Status.PUBLISHED:
+            return Response({"detail": "Only published exam runs can have individual exams shifted."}, status=400)
+        if not self._can_access(request.user, run.semester, run.scope_type, run.scope_id, manage=True):
+            return Response({"detail": "Only the assigned exam officer or originating admin can shift exam events."}, status=403)
+
+        course_id = request.data.get("course_id")
+        original_date = request.data.get("original_date")
+        new_date = request.data.get("new_date")
+        new_start_time = request.data.get("new_start_time")
+        new_end_time = request.data.get("new_end_time")
+        reason = request.data.get("reason", "")
+
+        if not all([course_id, original_date, new_date, new_start_time, new_end_time]):
+            return Response(
+                {"detail": "course_id, original_date, new_date, new_start_time, and new_end_time are required."},
+                status=400,
+            )
+
+        # Locate the event in the run
+        try:
+            course_id = int(course_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "course_id must be an integer."}, status=400)
+
+        event = next(
+            (ev for ev in (run.events or []) if ev.get("course_id") == course_id and ev.get("date") == str(original_date)),
+            None,
+        )
+        if not event:
+            return Response({"detail": "No matching exam event found in this run for the given course_id and original_date."}, status=404)
+
+        # Parse new times
+        try:
+            import datetime as dt_mod
+            new_date_parsed = dt_mod.date.fromisoformat(str(new_date))
+            new_start_parsed = dt_mod.time.fromisoformat(str(new_start_time))
+            new_end_parsed = dt_mod.time.fromisoformat(str(new_end_time))
+            orig_date_parsed = dt_mod.date.fromisoformat(str(original_date))
+            orig_start_parsed = dt_mod.time.fromisoformat(str(event.get("start_time", "09:00:00"))[:8])
+            orig_end_parsed = dt_mod.time.fromisoformat(str(event.get("end_time", "12:00:00"))[:8])
+        except ValueError as exc:
+            return Response({"detail": f"Invalid date/time format: {exc}"}, status=400)
+
+        if new_start_parsed >= new_end_parsed:
+            return Response({"detail": "new_start_time must be before new_end_time."}, status=400)
+
+        today = timezone.localdate()
+        if new_date_parsed < today:
+            return Response({"detail": "Cannot shift an exam to a past date."}, status=400)
+
+        # Venue-time availability check across all venues used by this event
+        from .conflict_engine import check_venue_overlap
+        from venues.models import Venue
+
+        venue_conflicts = []
+        for venue_alloc in event.get("venues", []):
+            venue_id = venue_alloc.get("venue_id")
+            if not venue_id:
+                continue
+            venue_obj = Venue.objects.filter(pk=venue_id).first()
+            if not venue_obj:
+                continue
+            conflicts = check_venue_overlap(
+                venue=venue_obj,
+                date=new_date_parsed,
+                start_time=new_start_parsed,
+                end_time=new_end_parsed,
+            )
+            # Also check other exam events in the same run on the new date/time
+            for other_ev in self._effective_events(run):
+                if other_ev.get("status") == "cancelled":
+                    continue
+                if (
+                    other_ev.get("course_id") == course_id
+                    and str(other_ev.get("original_date")) == str(original_date)
+                ):
+                    continue
+                if other_ev.get("date") != str(new_date):
+                    continue
+                other_start = dt_mod.time.fromisoformat(str(other_ev.get("start_time", "09:00:00"))[:8])
+                other_end = dt_mod.time.fromisoformat(str(other_ev.get("end_time", "12:00:00"))[:8])
+                if new_start_parsed < other_end and new_end_parsed > other_start:
+                    for ov in other_ev.get("venues", []):
+                        if ov.get("venue_id") == venue_id:
+                            conflicts.append({
+                                "type": "venue_clash",
+                                "venue_id": venue_id,
+                                "venue_name": venue_alloc.get("venue_name", ""),
+                                "date": str(new_date),
+                                "conflicting_title": other_ev.get("course_code", f"Course {other_ev.get('course_id')}"),
+                            })
+            if conflicts:
+                venue_conflicts.extend(conflicts)
+
+        if venue_conflicts:
+            return Response(
+                {"detail": "Proposed date/time conflicts with an existing booking at one or more exam venues.", "conflicts": venue_conflicts},
+                status=400,
+            )
+
+        # Persist the override (upsert — re-shifting replaces previous override)
+        override, _ = ExamScheduleOverride.objects.update_or_create(
+            run=run,
+            course_id=course_id,
+            original_date=orig_date_parsed,
+            defaults={
+                "original_start_time": orig_start_parsed,
+                "original_end_time": orig_end_parsed,
+                "action": ExamScheduleOverride.ActionType.SHIFTED,
+                "new_date": new_date_parsed,
+                "new_start_time": new_start_parsed,
+                "new_end_time": new_end_parsed,
+                "reason": reason,
+                "actioned_by": request.user,
+            },
+        )
+
+        # Notify students, lecturers, and the course's owning admin hierarchy
+        try:
+            from notifications.models import Notification
+            from notifications.services import resolve_course_recipients, dispatch_event_notifications_bulk
+            from courses.models import Course
+            from accounts.models import AdminOfficer
+
+            course = Course.objects.filter(pk=course_id).select_related(
+                "owning_department__faculty__school"
+            ).first()
+            if course:
+                recipients = resolve_course_recipients(course, semester=run.semester)
+                course_code = event.get("course_code") or course.code
+                body = (
+                    f"Exam for {course_code} originally scheduled on {original_date} has been "
+                    f"shifted to {new_date} ({new_start_time[:5]} – {new_end_time[:5]}). "
+                    f"Venue remains unchanged."
+                )
+                if reason:
+                    body += f" Reason: {reason}"
+                dispatch_event_notifications_bulk(
+                    recipients=recipients,
+                    notification_type=Notification.NotificationType.EXAM_RESCHEDULED,
+                    title=f"Exam Rescheduled: {course_code}",
+                    body=body,
+                    related_model="ExamScheduleOverride",
+                    related_id=override.id,
+                )
+
+                # Notify admins in the course's owning hierarchy (dept -> faculty -> school)
+                # NOT the run scope — courses are shared across scopes via access grants
+                admin_notify_users = set()
+                dept = course.owning_department
+                faculty = dept.faculty if dept else getattr(course, "owning_faculty", None)
+                school = (
+                    faculty.school if faculty else getattr(course, "owning_school", None)
+                )
+                for level_name, filter_kwargs in [
+                    ("department", {"scope_department": dept} if dept else None),
+                    ("faculty", {"scope_faculty": faculty} if faculty else None),
+                    ("school", {"scope_school": school} if school else None),
+                ]:
+                    if not filter_kwargs:
+                        continue
+                    for a in AdminOfficer.objects.filter(
+                        level=level_name, user__is_active=True, **filter_kwargs
+                    ).select_related("user"):
+                        if a.user and a.user != request.user:
+                            admin_notify_users.add(a.user)
+                if admin_notify_users:
+                    dispatch_event_notifications_bulk(
+                        recipients=list(admin_notify_users),
+                        notification_type=Notification.NotificationType.EXAM_RESCHEDULED,
+                        title=f"Exam Shifted: {course_code}",
+                        body=f"Exam for {course_code} was shifted from {original_date} to {new_date} by {getattr(request.user, 'identifier', 'an admin')}.",
+                        related_model="ExamScheduleOverride",
+                        related_id=override.id,
+                    )
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).error(f"Failed to dispatch exam shift notification: {exc}")
+
+        return Response({
+            "detail": "Exam successfully shifted.",
+            "override_id": override.id,
+            "course_id": course_id,
+            "original_date": str(orig_date_parsed),
+            "new_date": str(new_date_parsed),
+            "new_start_time": new_start_parsed.strftime("%H:%M"),
+            "new_end_time": new_end_parsed.strftime("%H:%M"),
+        }, status=200)
+
+    @action(detail=False, methods=["post"], url_path=r"runs/(?P<run_id>[^/.]+)/cancel-exam")
+    def cancel_exam(self, request, run_id=None):
+        """
+        Cancel a single exam event within a published run.
+        Requires: course_id, original_date.
+        Optional: reason.
+        """
+        run, error = self._get_run(request, run_id)
+        if error:
+            return error
+        if run.status != ExamOptimizerRun.Status.PUBLISHED:
+            return Response({"detail": "Only published exam runs can have individual exams cancelled."}, status=400)
+        if not self._can_access(request.user, run.semester, run.scope_type, run.scope_id, manage=True):
+            return Response({"detail": "Only the assigned exam officer or originating admin can cancel exam events."}, status=403)
+
+        course_id = request.data.get("course_id")
+        original_date = request.data.get("original_date")
+        reason = request.data.get("reason", "")
+
+        if not course_id or not original_date:
+            return Response({"detail": "course_id and original_date are required."}, status=400)
+
+        try:
+            course_id = int(course_id)
+        except (TypeError, ValueError):
+            return Response({"detail": "course_id must be an integer."}, status=400)
+
+        event = next(
+            (ev for ev in (run.events or []) if ev.get("course_id") == course_id and ev.get("date") == str(original_date)),
+            None,
+        )
+        if not event:
+            return Response({"detail": "No matching exam event found in this run for the given course_id and original_date."}, status=404)
+
+        # Check if already cancelled
+        existing = ExamScheduleOverride.objects.filter(
+            run=run, course_id=course_id, original_date=original_date,
+            action=ExamScheduleOverride.ActionType.CANCELLED,
+        ).first()
+        if existing:
+            return Response({"detail": "This exam event is already cancelled."}, status=400)
+
+        try:
+            import datetime as dt_mod
+            orig_date_parsed = dt_mod.date.fromisoformat(str(original_date))
+            orig_start_parsed = dt_mod.time.fromisoformat(str(event.get("start_time", "09:00:00"))[:8])
+            orig_end_parsed = dt_mod.time.fromisoformat(str(event.get("end_time", "12:00:00"))[:8])
+        except ValueError as exc:
+            return Response({"detail": f"Invalid date format: {exc}"}, status=400)
+
+        effective_event = next(
+            (
+                item for item in self._effective_events(run)
+                if item.get("course_id") == course_id
+                and str(item.get("original_date")) == str(original_date)
+            ),
+            event,
+        )
+        scheduled_date = effective_event.get("date", str(original_date))
+
+        override, _ = ExamScheduleOverride.objects.update_or_create(
+            run=run,
+            course_id=course_id,
+            original_date=orig_date_parsed,
+            defaults={
+                "original_start_time": orig_start_parsed,
+                "original_end_time": orig_end_parsed,
+                "action": ExamScheduleOverride.ActionType.CANCELLED,
+                "new_date": None,
+                "new_start_time": None,
+                "new_end_time": None,
+                "reason": reason,
+                "actioned_by": request.user,
+            },
+        )
+
+        # Notify students, lecturers, and the course's owning admin hierarchy
+        try:
+            from notifications.models import Notification
+            from notifications.services import resolve_course_recipients, dispatch_event_notifications_bulk
+            from courses.models import Course
+            from accounts.models import AdminOfficer
+
+            course = Course.objects.filter(pk=course_id).select_related(
+                "owning_department__faculty__school"
+            ).first()
+            if course:
+                recipients = resolve_course_recipients(course, semester=run.semester)
+                course_code = event.get("course_code") or course.code
+                body = f"Exam for {course_code} scheduled on {scheduled_date} has been CANCELLED."
+                if reason:
+                    body += f" Reason: {reason}"
+                dispatch_event_notifications_bulk(
+                    recipients=recipients,
+                    notification_type=Notification.NotificationType.EXAM_CANCELLED,
+                    title=f"Exam Cancelled: {course_code}",
+                    body=body,
+                    related_model="ExamScheduleOverride",
+                    related_id=override.id,
+                )
+
+                # Notify admins in the course's owning hierarchy (dept -> faculty -> school)
+                # NOT the run scope — courses are shared across scopes via access grants
+                admin_notify_users = set()
+                dept = course.owning_department
+                faculty = dept.faculty if dept else getattr(course, "owning_faculty", None)
+                school = (
+                    faculty.school if faculty else getattr(course, "owning_school", None)
+                )
+                for level_name, filter_kwargs in [
+                    ("department", {"scope_department": dept} if dept else None),
+                    ("faculty", {"scope_faculty": faculty} if faculty else None),
+                    ("school", {"scope_school": school} if school else None),
+                ]:
+                    if not filter_kwargs:
+                        continue
+                    for a in AdminOfficer.objects.filter(
+                        level=level_name, user__is_active=True, **filter_kwargs
+                    ).select_related("user"):
+                        if a.user and a.user != request.user:
+                            admin_notify_users.add(a.user)
+                if admin_notify_users:
+                    dispatch_event_notifications_bulk(
+                        recipients=list(admin_notify_users),
+                        notification_type=Notification.NotificationType.EXAM_CANCELLED,
+                        title=f"Exam Cancelled: {course_code}",
+                        body=f"Exam for {course_code} on {scheduled_date} was cancelled by {getattr(request.user, 'identifier', 'an admin')}.",
+                        related_model="ExamScheduleOverride",
+                        related_id=override.id,
+                    )
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).error(f"Failed to dispatch exam cancel notification: {exc}")
+
+        return Response({
+            "detail": "Exam successfully cancelled.",
+            "override_id": override.id,
+            "course_id": course_id,
+            "original_date": str(orig_date_parsed),
+            "scheduled_date": scheduled_date,
+        }, status=200)
 
     @action(detail=False, methods=["get", "post"], url_path="export-problem")
     def export_problem(self, request):

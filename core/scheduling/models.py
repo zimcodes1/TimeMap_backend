@@ -343,6 +343,49 @@ class FacultyExamPeriod(models.Model):
         return f"ExamPeriod({self.faculty.code} - {self.semester}: {self.start_date} to {self.end_date})"
 
 
+class ExamScheduleOverride(models.Model):
+    """
+    Per-event override applied on top of a published ExamOptimizerRun.
+    Stores shift (new date/time) or cancellation for a single exam event
+    identified by (run, course_id, original_date).
+    Venue is intentionally NOT overridable — exam venues are complex multi-hall
+    allocations managed by the optimizer.
+    """
+
+    class ActionType(models.TextChoices):
+        SHIFTED = "shifted", "Shifted"
+        CANCELLED = "cancelled", "Cancelled"
+
+    run = models.ForeignKey(
+        ExamOptimizerRun, on_delete=models.CASCADE, related_name="overrides"
+    )
+    course_id = models.PositiveIntegerField(help_text="Course ID from the optimizer event.")
+    original_date = models.DateField(help_text="Original exam date from the published run.")
+    original_start_time = models.TimeField()
+    original_end_time = models.TimeField()
+
+    action = models.CharField(max_length=10, choices=ActionType.choices)
+
+    # Populated only for SHIFTED — new date/time (venue stays the same)
+    new_date = models.DateField(null=True, blank=True)
+    new_start_time = models.TimeField(null=True, blank=True)
+    new_end_time = models.TimeField(null=True, blank=True)
+
+    reason = models.TextField(blank=True, default="")
+    actioned_by = models.ForeignKey(
+        User, null=True, on_delete=models.SET_NULL, related_name="exam_overrides"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        # One override per (run, course, original date) — re-shifting replaces the previous override
+        unique_together = ("run", "course_id", "original_date")
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"ExamOverride({self.action}: course={self.course_id} on {self.original_date} in run {self.run_id})"
+
+
 class TimetableGenerationRun(models.Model):
     """
     Tracks an automated timetable generation run produced by the Genetic Algorithm.
