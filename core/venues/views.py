@@ -1,9 +1,11 @@
 from accounts.permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_departments,
     get_user_scope_faculties,
     get_user_scope_schools,
+    is_user_exam_officer,
 )
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema
@@ -22,9 +24,23 @@ class FacilityViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsPasswordResetDone]
 
     def get_permissions(self):
-        if self.action in ["create", "update", "partial_update", "destroy"]:
+        if self.action in ["create", "destroy", "deactivate", "activate"]:
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
+        if self.action in ["update", "partial_update"]:
             return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole()]
         return super().get_permissions()
+
+    def update(self, request, *args, **kwargs):
+        if is_user_exam_officer(request.user):
+            allowed_fields = {"exam_capacity"}
+            disallowed = set(request.data.keys()) - allowed_fields
+            if disallowed:
+                return Response(
+                    {"detail": "Exam Officers may only update a venue's exam capacity."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            kwargs["partial"] = True
+        return super().update(request, *args, **kwargs)
 
 
 class VenueViewSet(viewsets.ModelViewSet):
@@ -303,9 +319,23 @@ class VenueViewSet(viewsets.ModelViewSet):
         )
 
     def get_permissions(self):
-        if self.action in ["create", "update", "partial_update", "destroy"]:
+        if self.action in ["create", "destroy", "deactivate", "activate"]:
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
+        if self.action in ["update", "partial_update"]:
             return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole()]
         return super().get_permissions()
+
+    def update(self, request, *args, **kwargs):
+        if is_user_exam_officer(request.user):
+            allowed_fields = {"exam_capacity"}
+            disallowed = set(request.data.keys()) - allowed_fields
+            if disallowed:
+                return Response(
+                    {"detail": "Exam Officers may only update a venue's exam capacity."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            kwargs["partial"] = True
+        return super().update(request, *args, **kwargs)
 
     @extend_schema(summary="Deactivate a venue", responses={200: VenueSerializer})
     @action(detail=True, methods=["post"])

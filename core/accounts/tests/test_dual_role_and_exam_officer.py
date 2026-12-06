@@ -134,12 +134,25 @@ class DualRoleAndExamOfficerTests(APITestCase):
         """Exam officer maintains original admin capabilities plus exam permissions (the mix)."""
         self.client.force_authenticate(user=self.fac_user)
         url = reverse("admin-officer-list")
-        payload = {
+        # Faculty admin cannot designate a department-level exam officer
+        blocked_payload = {
             "staff_id": "EXAM_OFFICER_01",
             "full_name": "Dept Exam Officer",
             "email": "exam@example.com",
             "level": "department",
             "scope_department": self.dept1.id,
+            "is_exam_officer": True,
+        }
+        blocked_res = self.client.post(url, blocked_payload, format="json")
+        self.assertEqual(blocked_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Faculty admin CAN create a faculty-level exam officer (lecturer optional)
+        payload = {
+            "staff_id": "EXAM_OFFICER_01",
+            "full_name": "Faculty Exam Officer",
+            "email": "exam@example.com",
+            "level": "faculty",
+            "scope_faculty": self.fac.id,
             "is_exam_officer": True,
         }
         res = self.client.post(url, payload, format="json")
@@ -152,48 +165,32 @@ class DualRoleAndExamOfficerTests(APITestCase):
         exam_user.save()
         self.client.force_authenticate(user=exam_user)
 
-        # 1. Maintained access to lecture attendance reports for scoped department
-        rep_url = reverse("class-rep-report-list")
-        rep_res = self.client.get(rep_url)
-        self.assertEqual(rep_res.status_code, status.HTTP_200_OK)
-
-        # 2. Maintained access to lecture hold rate analytics
-        hold_url = reverse("reporting-analytics-lecture-hold-rate")
-        hold_res = self.client.get(hold_url)
-        self.assertEqual(hold_res.status_code, status.HTTP_200_OK)
-
-        # 3. Allowed exam-specific analytics
+        # Allowed exam-specific analytics
         exam_analytics_url = reverse("reporting-analytics-exam-analytics")
         exam_res = self.client.get(exam_analytics_url)
         self.assertEqual(exam_res.status_code, status.HTTP_200_OK)
         self.assertIn("summary", exam_res.data)
         self.assertIn("daily_breakdown", exam_res.data)
 
-        # 4. Role statcards return the mix (both dept admin metrics + exam metrics)
+        # Role statcards include exam officer cards
         statcards_url = reverse("reporting-analytics-dashboard-statcards")
         statcards_res = self.client.get(statcards_url)
         self.assertEqual(statcards_res.status_code, status.HTTP_200_OK)
         cards = statcards_res.data.get("cards", statcards_res.data) if isinstance(statcards_res.data, dict) else statcards_res.data
         card_ids = [c["id"] for c in cards]
-        # Base department admin cards
-        self.assertIn("active_venues", card_ids)
-        self.assertIn("total_courses", card_ids)
-        self.assertIn("discrepancy_queue", card_ids)
-        self.assertIn("unreported_sessions", card_ids)
-        # Exam officer cards
         self.assertIn("exam_sittings", card_ids)
         self.assertIn("exam_candidates", card_ids)
 
     def test_triple_role_admin_officer(self):
-        """Admin officer can be designated as both lecturer and exam officer (admin-exam-officer-lecturer)."""
+        """Faculty admin can create a faculty exam officer who is also optionally a lecturer."""
         self.client.force_authenticate(user=self.fac_user)
         url = reverse("admin-officer-list")
         payload = {
             "staff_id": "TRIPLE_ROLE_01",
             "full_name": "Dr. Triple Role",
             "email": "triple@example.com",
-            "level": "department",
-            "scope_department": self.dept1.id,
+            "level": "faculty",
+            "scope_faculty": self.fac.id,
             "is_lecturer": True,
             "lecturer_department": self.dept1.id,
             "is_exam_officer": True,

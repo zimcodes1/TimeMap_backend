@@ -1,6 +1,7 @@
 from accounts.models import AdminOfficer
 from accounts.permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_departments,
     get_user_scope_faculties,
@@ -30,7 +31,7 @@ class DiscrepancyRequestViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ["approve", "reject"]:
-            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole()]
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
         return [IsAuthenticated(), IsPasswordResetDone()]
 
     def get_queryset(self):

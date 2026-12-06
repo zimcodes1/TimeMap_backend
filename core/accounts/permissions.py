@@ -201,7 +201,11 @@ def get_user_scope_lecturers(user):
             if admin_prof.scope_department:
                 return LecturerStaff.objects.filter(department=admin_prof.scope_department)
             return LecturerStaff.objects.none()
-        # Faculty, school, university admins do NOT manage lecturers directly.
+        if admin_prof.level == "faculty":
+            if admin_prof.scope_faculty:
+                return LecturerStaff.objects.filter(department__faculty=admin_prof.scope_faculty)
+            return LecturerStaff.objects.none()
+        # School and university admins do NOT manage lecturers directly.
         return LecturerStaff.objects.none()
 
     return LecturerStaff.objects.none()
@@ -241,11 +245,12 @@ def get_user_scope_admin_officers(user):
             return AdminOfficer.objects.none()
 
         elif admin_prof.level == "faculty":
-            # Faculty admins manage department-scoped admins within their faculty only
+            # Faculty admins manage department-scoped admins in their faculty + their faculty exam officer
             if admin_prof.scope_faculty:
+                from django.db.models import Q
                 return AdminOfficer.objects.filter(
-                    level="department",
-                    scope_department__faculty=admin_prof.scope_faculty,
+                    Q(level="department", scope_department__faculty=admin_prof.scope_faculty)
+                    | Q(level="faculty", scope_faculty=admin_prof.scope_faculty, is_exam_officer=True)
                 )
             return AdminOfficer.objects.none()
 

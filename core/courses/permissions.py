@@ -1,3 +1,4 @@
+from accounts.permissions import is_user_exam_officer
 from rest_framework import permissions
 from rest_framework.permissions import BasePermission
 from .models import Course
@@ -32,6 +33,22 @@ class CanManageCourse(BasePermission):
             level = admin_prof.level
             if level in ["university", "system"]:
                 return False  # System level: edit none, delete none
+
+            if is_user_exam_officer(user):
+                if request.method not in ["PUT", "PATCH"]:
+                    self.message = "Exam Officers can only configure exam settings on existing courses."
+                    return False
+                allowed_exam_fields = {
+                    "exam_type",
+                    "exam_duration_per_student_minutes",
+                    "duration_per_student_minutes",
+                    "exam_duration_minutes",
+                    "requires_cbt",
+                }
+                if any(k not in allowed_exam_fields for k in request.data.keys()):
+                    self.message = "Exam Officers may only update course exam configuration fields."
+                    return False
+
             return level in ["school", "faculty", "department"]
 
         return False
