@@ -44,11 +44,12 @@ class ClassRepReportViewSet(viewsets.ModelViewSet):
             "lecture_session__timetable_entry__course__lecturers",
         )
 
+        mine = self.request.query_params.get("mine") in ("true", "1")
         if user.role == "student" and hasattr(user, "student_profile"):
             if not user.student_profile.is_class_rep:
                 return ClassRepReport.objects.none()
             qs = qs.filter(reported_by=user.student_profile)
-        elif user.role == "lecturer" and hasattr(user, "lecturer_profile"):
+        elif (user.role == "lecturer" or mine) and hasattr(user, "lecturer_profile"):
             qs = qs.filter(lecture_session__timetable_entry__course__lecturers=user.lecturer_profile)
         elif user.role == "admin" and hasattr(user, "admin_profile"):
             dept_qs = get_user_scope_departments(user)

@@ -313,7 +313,13 @@ class IsStudentRole(BasePermission):
 
 class IsLecturerRole(BasePermission):
     def has_permission(self, request, view):
-        return bool(request.user and request.user.is_authenticated and request.user.role == "lecturer")
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if user.role == "lecturer":
+            return True
+        admin_prof = getattr(user, "admin_profile", None)
+        return bool(admin_prof and admin_prof.is_lecturer and hasattr(user, "lecturer_profile"))
 
 
 def is_user_exam_officer(user):
