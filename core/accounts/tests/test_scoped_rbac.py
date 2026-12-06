@@ -202,6 +202,34 @@ class ScopedRBACPermissionsTests(APITestCase):
         self.assertNotIn(self.fac2_admin.id, ids)
         self.assertNotIn(self.dept3_admin.id, ids)
 
+    def test_faculty_admin_does_not_see_exam_officers_in_admin_officer_list(self):
+        """Faculty Admin must not see department or faculty exam officers on the admin-officer list."""
+        dept_eo_user = User.objects.create_user(identifier="DEPT_EO_HIDE", role=User.Role.ADMIN, password="pass")
+        dept_eo = AdminOfficer.objects.create(
+            user=dept_eo_user,
+            staff_id="DEPT_EO_HIDE",
+            full_name="Dept EO",
+            level=AdminOfficer.Level.DEPARTMENT,
+            scope_department=self.dept1,
+            is_exam_officer=True,
+        )
+        fac_eo_user = User.objects.create_user(identifier="FAC_EO_HIDE", role=User.Role.ADMIN, password="pass")
+        fac_eo = AdminOfficer.objects.create(
+            user=fac_eo_user,
+            staff_id="FAC_EO_HIDE",
+            full_name="Fac EO",
+            level=AdminOfficer.Level.FACULTY,
+            scope_faculty=self.fac1,
+            is_exam_officer=True,
+        )
+        self.client.force_authenticate(user=self.fac1_user)
+        res = self.client.get(reverse("admin-officer-list"))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = [a["id"] for a in res.data]
+        self.assertIn(self.dept1_admin.id, ids)
+        self.assertNotIn(dept_eo.id, ids)
+        self.assertNotIn(fac_eo.id, ids)
+
     def test_faculty_admin_can_create_dept_admin_in_their_faculty(self):
         """Faculty Admin can create a dept-scoped admin under a dept in their faculty."""
         self.client.force_authenticate(user=self.fac1_user)
@@ -294,6 +322,28 @@ class ScopedRBACPermissionsTests(APITestCase):
             "department": self.dept1.id,
         })
         self.assertEqual(create_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_faculty_admin_cannot_remove_department_exam_officer(self):
+        """Faculty Admin cannot remove or designate a lecturer who is already a Department Exam Officer."""
+        self.client.force_authenticate(user=self.dept1_user)
+        assign_res = self.client.patch(
+            reverse("lecturer-detail", args=[self.lecturer1.id]),
+            {"is_exam_officer": True},
+            format="json",
+        )
+        self.assertEqual(assign_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(assign_res.data["is_department_exam_officer"])
+        self.assertFalse(assign_res.data["is_faculty_exam_officer"])
+
+        self.client.force_authenticate(user=self.fac1_user)
+        remove_res = self.client.patch(
+            reverse("lecturer-detail", args=[self.lecturer1.id]),
+            {"is_exam_officer": False},
+            format="json",
+        )
+        self.assertEqual(remove_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.lecturer1.user.refresh_from_db()
+        self.assertTrue(self.lecturer1.user.admin_profile.is_exam_officer)
 
     def test_school_admin_sees_no_students(self):
         """School Admin gets empty list from students endpoint."""

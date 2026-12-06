@@ -545,6 +545,7 @@ def get_venue_utilization_analytics(
             venue_hours[v.id] = {
                 "venue_id": v.id,
                 "venue_name": v.name,
+                "venue_code": v.code or "",
                 "total_booked_hours": 0.0,
                 "total_sessions": 0,
             }
@@ -552,6 +553,7 @@ def get_venue_utilization_analytics(
     for s in sessions:
         v_id = s.venue_id
         v_name = s.venue.name if s.venue else "Unknown Venue"
+        v_code = (s.venue.code or "") if s.venue else ""
         t_start = datetime.datetime.combine(s.session_date, s.session_start_time)
         t_end = datetime.datetime.combine(s.session_date, s.session_end_time)
         hours = max(0.0, (t_end - t_start).total_seconds() / 3600.0)
@@ -560,6 +562,7 @@ def get_venue_utilization_analytics(
             venue_hours[v_id] = {
                 "venue_id": v_id,
                 "venue_name": v_name,
+                "venue_code": v_code,
                 "total_booked_hours": 0.0,
                 "total_sessions": 0,
             }

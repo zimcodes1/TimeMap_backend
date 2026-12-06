@@ -1161,7 +1161,7 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
     """Exam officer interface for running and reading the dedicated exam optimizer."""
     permission_classes = [IsAuthenticated, IsPasswordResetDone]
 
-    def _can_access(self, user, semester, scope_type, scope_id, manage=False):
+    def _can_access(self, user, semester, scope_type, scope_id, manage=False, role_only=False):
         from hierarchy.models import Department, Faculty, School
         from .models import GenerationScopePermission
         try: scope_id = int(scope_id)
@@ -1195,13 +1195,13 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             in_scope = profile.level == "department" and profile.scope_department_id == department.id
             fallback = not assigned_officer and in_scope
             officer = bool(profile.is_exam_officer and profile.level == "department" and profile.scope_department_id == scope_id)
-            has_role = officer or fallback
-            if not has_role: return False
             if manage:
                 if officer:
                     return True
-                return bool(perm and perm.allow_department_exam_generation)
-            return True
+                return bool(fallback and perm and perm.allow_department_exam_generation)
+            if role_only:
+                return officer or fallback
+            return officer or in_scope
         elif scope_type == "faculty":
             faculty = Faculty.objects.filter(pk=scope_id, school=semester.session.school).first()
             if not faculty: return False
@@ -1209,13 +1209,13 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             in_scope = profile.level == "faculty" and profile.scope_faculty_id == faculty.id
             fallback = not assigned_officer and in_scope
             officer = bool(profile.is_exam_officer and profile.level == "faculty" and profile.scope_faculty_id == scope_id)
-            has_role = officer or fallback
-            if not has_role: return False
             if manage:
                 if officer:
                     return True
-                return bool(perm and perm.allow_faculty_exam_generation)
-            return True
+                return bool(fallback and perm and perm.allow_faculty_exam_generation)
+            if role_only:
+                return officer or fallback
+            return officer or in_scope
         return False
 
     @action(detail=False, methods=["get"], url_path="access")
@@ -1226,7 +1226,8 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             return Response({"detail": "semester, scope_type and scope_id are required."}, status=400)
         can_view = self._can_access(request.user, semester, scope_type, scope_id, manage=False)
         can_optimize = self._can_access(request.user, semester, scope_type, scope_id, manage=True)
-        return Response({"can_view": can_view, "can_optimize": can_optimize, "can_manage_events": can_view})
+        can_manage_events = self._can_access(request.user, semester, scope_type, scope_id, role_only=True)
+        return Response({"can_view": can_view, "can_optimize": can_optimize, "can_manage_events": can_manage_events})
 
     def _can_manage_exam_event(self, user, run, course_id):
         """
@@ -1247,9 +1248,9 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             return False
 
         if profile.level == "department" and profile.scope_department_id == course.owning_department_id:
-            return self._can_access(user, run.semester, "department", profile.scope_department_id, manage=False)
+            return self._can_access(user, run.semester, "department", profile.scope_department_id, role_only=True)
         if profile.level == "faculty" and profile.scope_faculty_id == course.owning_department.faculty_id:
-            return self._can_access(user, run.semester, "faculty", profile.scope_faculty_id, manage=False)
+            return self._can_access(user, run.semester, "faculty", profile.scope_faculty_id, role_only=True)
         return False
 
     @action(detail=False, methods=["get"], url_path="timetable")
