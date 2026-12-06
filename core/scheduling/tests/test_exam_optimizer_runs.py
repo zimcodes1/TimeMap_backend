@@ -296,3 +296,27 @@ class ExamOptimizerRunWorkflowTests(APITestCase):
         self.assertIn("Event ID,Course Code,Course Title", csv_text)
         self.assertIn("CSC201", csv_text)
 
+    def test_faculty_admin_can_still_view_timetable_when_faculty_exam_officer_assigned(self):
+        eo_user = User.objects.create_user(identifier="FAC_EO_TIMETABLE", role=User.Role.ADMIN, password="password")
+        AdminOfficer.objects.create(
+            user=eo_user,
+            staff_id="FAC_EO_TIMETABLE",
+            full_name="Faculty Exam Officer",
+            level=AdminOfficer.Level.FACULTY,
+            scope_faculty=self.faculty,
+            is_exam_officer=True,
+        )
+        self.client.force_authenticate(self.faculty_admin_user)
+        access = self.client.get("/api/scheduling/exam-optimizer/access/", {
+            "semester": self.semester.id, "scope_type": "faculty", "scope_id": self.faculty.id,
+        })
+        self.assertEqual(access.status_code, 200)
+        self.assertTrue(access.data["can_view"])
+        self.assertFalse(access.data["can_optimize"])
+        self.assertFalse(access.data["can_manage_events"])
+        timetable = self.client.get("/api/scheduling/exam-optimizer/timetable/", {
+            "semester": self.semester.id, "scope_type": "faculty", "scope_id": self.faculty.id,
+        })
+        self.assertEqual(timetable.status_code, 200)
+
+

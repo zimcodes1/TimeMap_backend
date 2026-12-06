@@ -206,6 +206,8 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
             and admin_profile.scope_faculty_id == instance.department.faculty_id
         )
         data["is_exam_officer"] = is_dept_exam_officer or is_faculty_exam_officer
+        data["is_department_exam_officer"] = is_dept_exam_officer
+        data["is_faculty_exam_officer"] = is_faculty_exam_officer
         data["is_department_admin"] = bool(
             admin_profile
             and admin_profile.level == "department"
@@ -286,7 +288,7 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
             if not allowed_depts.filter(id=department.id).exists():
                 raise serializers.ValidationError({"department": "You do not have permission to assign lecturers to this department."})
 
-        if is_exam_officer and instance:
+        if "is_exam_officer" in attrs and instance:
             existing_admin = getattr(instance.user, "admin_profile", None)
             if is_faculty_admin:
                 if existing_admin and existing_admin.level == AdminOfficer.Level.DEPARTMENT:
@@ -295,13 +297,22 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
                             "is_exam_officer": "This lecturer is already a Department Administrator and cannot be designated as Faculty Exam Officer."
                         })
                     raise serializers.ValidationError({
-                        "is_exam_officer": "This lecturer is currently a Department Exam Officer. Remove their department exam officer role first."
+                        "is_exam_officer": "This lecturer is a Department Exam Officer and cannot be designated or modified by a faculty administrator."
                     })
                 if existing_admin and existing_admin.level != AdminOfficer.Level.FACULTY:
                     raise serializers.ValidationError({
                         "is_exam_officer": "This account already holds another administrative role."
                     })
-            elif existing_admin and (
+                if attrs.get("is_exam_officer") is False and not (
+                    existing_admin
+                    and existing_admin.level == AdminOfficer.Level.FACULTY
+                    and existing_admin.is_exam_officer
+                    and existing_admin.scope_faculty_id == req_admin_profile.scope_faculty_id
+                ):
+                    raise serializers.ValidationError({
+                        "is_exam_officer": "This lecturer is not the Faculty Exam Officer for your faculty."
+                    })
+            elif is_exam_officer and existing_admin and (
                 existing_admin.level != AdminOfficer.Level.DEPARTMENT
                 or existing_admin.scope_department_id != department.id
             ):

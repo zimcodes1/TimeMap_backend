@@ -245,12 +245,12 @@ def get_user_scope_admin_officers(user):
             return AdminOfficer.objects.none()
 
         elif admin_prof.level == "faculty":
-            # Faculty admins manage department-scoped admins in their faculty + their faculty exam officer
+            # Faculty admins manage department-scoped admins in their faculty (excluding exam officers)
             if admin_prof.scope_faculty:
-                from django.db.models import Q
                 return AdminOfficer.objects.filter(
-                    Q(level="department", scope_department__faculty=admin_prof.scope_faculty)
-                    | Q(level="faculty", scope_faculty=admin_prof.scope_faculty, is_exam_officer=True)
+                    level="department",
+                    scope_department__faculty=admin_prof.scope_faculty,
+                    is_exam_officer=False,
                 )
             return AdminOfficer.objects.none()
 
