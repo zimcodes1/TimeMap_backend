@@ -340,13 +340,14 @@ class TimetableEntryViewSet(viewsets.ModelViewSet):
         user = self.request.user
         semester_param = self.request.query_params.get("semester")
 
+        mine = self.request.query_params.get("mine") in ("true", "1")
         if user.role == "student" and hasattr(user, "student_profile"):
             from courses.services import get_visible_courses_for_student
             visible_courses = get_visible_courses_for_student(user.student_profile, semester=semester_param)
             qs = TimetableEntry.objects.filter(
                 Q(course__in=visible_courses) | Q(entry_type="event")
             ).distinct()
-        elif user.role == "lecturer" and hasattr(user, "lecturer_profile"):
+        elif (user.role == "lecturer" or mine) and hasattr(user, "lecturer_profile"):
             qs = TimetableEntry.objects.filter(
                 Q(course__lecturers=user.lecturer_profile) | Q(entry_type="event")
             ).distinct()
@@ -505,6 +506,7 @@ class LectureSessionViewSet(viewsets.ModelViewSet):
         user = self.request.user
         semester_param = self.request.query_params.get("semester")
 
+        mine = self.request.query_params.get("mine") in ("true", "1")
         if user.role == "student" and hasattr(user, "student_profile"):
             student = user.student_profile
             from courses.services import get_visible_courses_for_student
@@ -517,7 +519,7 @@ class LectureSessionViewSet(viewsets.ModelViewSet):
             # Non-class rep students cannot view previous past lectures
             if not student.is_class_rep:
                 qs = qs.filter(session_date__gte=date.today())
-        elif user.role == "lecturer" and hasattr(user, "lecturer_profile"):
+        elif (user.role == "lecturer" or mine) and hasattr(user, "lecturer_profile"):
             qs = LectureSession.objects.filter(
                 Q(timetable_entry__course__lecturers=user.lecturer_profile)
                 | Q(timetable_entry__entry_type="event")
@@ -619,10 +621,8 @@ class LectureSessionViewSet(viewsets.ModelViewSet):
         is_authorized = False
         if request.user.is_superuser:
             is_authorized = True
-        elif request.user.role == "lecturer" and lecturer_profile:
-            course = getattr(session.timetable_entry, "course", None)
-            if course and course.lecturers.filter(id=lecturer_profile.id).exists():
-                is_authorized = True
+        elif lecturer_profile and (getattr(session.timetable_entry, "course", None) and session.timetable_entry.course.lecturers.filter(id=lecturer_profile.id).exists()):
+            is_authorized = True
         elif admin_profile:
             from accounts.models import AdminOfficer
             if admin_profile.level == AdminOfficer.Level.SCHOOL:
@@ -748,10 +748,8 @@ class LectureSessionViewSet(viewsets.ModelViewSet):
         is_authorized = False
         if request.user.is_superuser:
             is_authorized = True
-        elif request.user.role == "lecturer" and lecturer_profile:
-            course = getattr(session.timetable_entry, "course", None)
-            if course and course.lecturers.filter(id=lecturer_profile.id).exists():
-                is_authorized = True
+        elif lecturer_profile and (getattr(session.timetable_entry, "course", None) and session.timetable_entry.course.lecturers.filter(id=lecturer_profile.id).exists()):
+            is_authorized = True
         elif admin_profile:
             from accounts.models import AdminOfficer
             if admin_profile.level == AdminOfficer.Level.SCHOOL:
@@ -828,10 +826,8 @@ class LectureSessionViewSet(viewsets.ModelViewSet):
         is_authorized = False
         if request.user.is_superuser:
             is_authorized = True
-        elif request.user.role == "lecturer" and lecturer_profile:
-            course = getattr(session.timetable_entry, "course", None)
-            if course and course.lecturers.filter(id=lecturer_profile.id).exists():
-                is_authorized = True
+        elif lecturer_profile and (getattr(session.timetable_entry, "course", None) and session.timetable_entry.course.lecturers.filter(id=lecturer_profile.id).exists()):
+            is_authorized = True
         elif admin_profile:
             from accounts.models import AdminOfficer
             if admin_profile.level == AdminOfficer.Level.SCHOOL:
