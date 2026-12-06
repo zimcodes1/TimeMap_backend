@@ -1,5 +1,6 @@
 from accounts.permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_departments,
     get_user_scope_faculties,
@@ -99,14 +100,14 @@ class UnreportedSessionFlagViewSet(mixins.ListModelMixin, mixins.RetrieveModelMi
         ).distinct()
 
     @extend_schema(summary="Acknowledge an unreported session flag", responses={200: UnreportedSessionFlagSerializer})
-    @action(detail=True, methods=["post"], permission_classes=[IsAuthenticated, IsPasswordResetDone, IsAdminUserRole])
+    @action(detail=True, methods=["post"], permission_classes=[IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, IsNotExamOfficer])
     def acknowledge(self, request, pk=None):
         flag = self.get_object()
         ack = acknowledge_unreported_flag(flag, request.user)
         return Response(UnreportedSessionFlagSerializer(ack).data, status=status.HTTP_200_OK)
 
     @extend_schema(summary="Trigger manual unreported session sweep", responses={200: dict})
-    @action(detail=False, methods=["post"], permission_classes=[IsAuthenticated, IsPasswordResetDone, IsAdminUserRole])
+    @action(detail=False, methods=["post"], permission_classes=[IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, IsNotExamOfficer])
     def trigger_sweep(self, request):
         flagged_count = run_unreported_sessions_sweep()
         return Response({"message": f"Sweep completed successfully. Flagged {flagged_count} unreported sessions.", "flagged_count": flagged_count}, status=status.HTTP_200_OK)

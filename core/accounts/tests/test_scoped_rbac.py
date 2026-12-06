@@ -282,12 +282,18 @@ class ScopedRBACPermissionsTests(APITestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(len(res.data), 0)
 
-    def test_faculty_admin_sees_no_lecturers(self):
-        """Faculty Admin gets empty list from lecturers endpoint."""
+    def test_faculty_admin_sees_faculty_lecturers_readonly(self):
+        """Faculty Admin can view lecturers in their faculty (for exam officer designation) but cannot create or mutate them."""
         self.client.force_authenticate(user=self.fac1_user)
         res = self.client.get(reverse("lecturer-list"))
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(res.data), 0)
+        self.assertGreaterEqual(len(res.data), 1)
+        create_res = self.client.post(reverse("lecturer-list"), {
+            "staff_id": "LEC_NEW",
+            "full_name": "Blocked Lec",
+            "department": self.dept1.id,
+        })
+        self.assertEqual(create_res.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_school_admin_sees_no_students(self):
         """School Admin gets empty list from students endpoint."""

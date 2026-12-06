@@ -97,8 +97,8 @@ class ExamOfficerCoursePermissionsTests(APITestCase):
             level=AdminOfficer.Level.FACULTY, scope_faculty=self.faculty, is_exam_officer=True,
         )
 
-    def test_exam_officer_can_create_and_manage_scope_course(self):
-        """Admin officer designated as exam officer maintains admin powers to create/edit scoped courses."""
+    def test_exam_officer_cannot_create_or_delete_scope_course(self):
+        """Exam officers may only configure exam settings, not create, delete, or edit general course fields."""
         self.client.force_authenticate(user=self.eo_user)
         res = self.client.post("/api/courses/courses/", {
             "code": "CSC102",
@@ -109,18 +109,17 @@ class ExamOfficerCoursePermissionsTests(APITestCase):
             "owning_department": self.dept1.id,
             "semester_type": "first",
         })
-        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-        new_course_id = res.data["id"]
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Can edit general fields on owned course
-        patch_res = self.client.patch(f"/api/courses/courses/{new_course_id}/", {
-            "title": "Updated Programming Principles",
+        # Cannot edit general fields on owned course
+        patch_res = self.client.patch(f"/api/courses/courses/{self.course_csc.id}/", {
+            "title": "Updated Intro to Computing",
         })
-        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(patch_res.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Can delete owned course
-        del_res = self.client.delete(f"/api/courses/courses/{new_course_id}/")
-        self.assertEqual(del_res.status_code, status.HTTP_204_NO_CONTENT)
+        # Cannot delete owned course
+        del_res = self.client.delete(f"/api/courses/courses/{self.course_csc.id}/")
+        self.assertEqual(del_res.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_exam_officer_cannot_create_course_outside_scope(self):
         """Admin officer designated as exam officer cannot create courses outside their assigned scope."""

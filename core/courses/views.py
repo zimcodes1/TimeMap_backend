@@ -1,5 +1,6 @@
 from accounts.permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_departments,
     get_user_scope_faculties,
@@ -278,7 +279,7 @@ class CourseViewSet(viewsets.ModelViewSet):
 
 class CourseAccessGrantViewSet(viewsets.ModelViewSet):
     serializer_class = CourseAccessGrantSerializer
-    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, CanManageCourseGrant]
+    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, IsNotExamOfficer, CanManageCourseGrant]
 
     def get_queryset(self):
         user = self.request.user

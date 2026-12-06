@@ -12,6 +12,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from .models import AdminOfficer, LecturerStaff, Student, User
 from .permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_admin_officers,
     get_user_scope_students,
@@ -200,7 +201,7 @@ class BaseUserViewSet(viewsets.ModelViewSet):
 
 class StudentViewSet(BaseUserViewSet):
     serializer_class = StudentProfileSerializer
-    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole]
+    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, IsNotExamOfficer]
 
     def get_queryset(self):
         return get_user_scope_students(self.request.user).exclude(user=self.request.user)
@@ -210,13 +211,59 @@ class LecturerViewSet(BaseUserViewSet):
     serializer_class = LecturerProfileSerializer
     permission_classes = [IsAuthenticated, IsPasswordResetDone]
 
+    def get_permissions(self):
+        if self.action in ["create", "update", "partial_update", "destroy", "toggle_active", "reset_password"]:
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
+        return super().get_permissions()
+
+    def _is_faculty_admin(self, user):
+        return (
+            user.role == "admin"
+            and hasattr(user, "admin_profile")
+            and user.admin_profile.level == "faculty"
+        )
+
+    def create(self, request, *args, **kwargs):
+        if self._is_faculty_admin(request.user):
+            return Response(
+                {"detail": "Faculty administrators cannot create lecturer accounts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().create(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        if self._is_faculty_admin(request.user):
+            return Response(
+                {"detail": "Faculty administrators cannot delete lecturer accounts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="toggle-active")
+    def toggle_active(self, request, pk=None):
+        if self._is_faculty_admin(request.user):
+            return Response(
+                {"detail": "Faculty administrators cannot change lecturer account status."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().toggle_active(request, pk=pk)
+
+    @action(detail=True, methods=["post"], url_path="reset-password")
+    def reset_password(self, request, pk=None):
+        if self._is_faculty_admin(request.user):
+            return Response(
+                {"detail": "Faculty administrators cannot reset lecturer passwords."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().reset_password(request, pk=pk)
+
     def get_queryset(self):
         return get_user_scope_lecturers(self.request.user).exclude(user=self.request.user)
 
 
 class AdminOfficerViewSet(BaseUserViewSet):
     serializer_class = AdminProfileSerializer
-    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole]
+    permission_classes = [IsAuthenticated, IsPasswordResetDone, IsAdminUserRole, IsNotExamOfficer]
 
     def get_queryset(self):
         return get_user_scope_admin_officers(self.request.user).exclude(user=self.request.user)

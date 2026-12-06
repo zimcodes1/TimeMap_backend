@@ -6,6 +6,7 @@ import time
 from typing import Any, Dict, Optional
 from accounts.permissions import (
     IsAdminUserRole,
+    IsNotExamOfficer,
     IsPasswordResetDone,
     get_user_scope_departments,
     get_user_scope_faculties,
@@ -416,7 +417,7 @@ class TimetableEntryViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ["create", "update", "partial_update", "destroy"]:
-            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole()]
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
         return super().get_permissions()
 
     def list(self, request, *args, **kwargs):
@@ -914,7 +915,7 @@ class ExamSittingViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in ["create", "update", "partial_update", "destroy"]:
-            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole()]
+            return [IsAuthenticated(), IsPasswordResetDone(), IsAdminUserRole(), IsNotExamOfficer()]
         return super().get_permissions()
 
     def list(self, request, *args, **kwargs):
@@ -1197,6 +1198,8 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             has_role = officer or fallback
             if not has_role: return False
             if manage:
+                if officer:
+                    return True
                 return bool(perm and perm.allow_department_exam_generation)
             return True
         elif scope_type == "faculty":
@@ -1209,6 +1212,8 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             has_role = officer or fallback
             if not has_role: return False
             if manage:
+                if officer:
+                    return True
                 return bool(perm and perm.allow_faculty_exam_generation)
             return True
         return False
@@ -1221,7 +1226,31 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             return Response({"detail": "semester, scope_type and scope_id are required."}, status=400)
         can_view = self._can_access(request.user, semester, scope_type, scope_id, manage=False)
         can_optimize = self._can_access(request.user, semester, scope_type, scope_id, manage=True)
-        return Response({"can_view": can_view, "can_optimize": can_optimize})
+        return Response({"can_view": can_view, "can_optimize": can_optimize, "can_manage_events": can_view})
+
+    def _can_manage_exam_event(self, user, run, course_id):
+        """
+        Allows shifting/cancelling an exam event if the user can manage the run's scope,
+        OR if the user is an assigned exam officer (or fallback scope admin) for the
+        department/faculty where the course originates.
+        """
+        if self._can_access(user, run.semester, run.scope_type, run.scope_id, manage=True):
+            return True
+
+        profile = getattr(user, "admin_profile", None)
+        if not profile or user.role != "admin":
+            return False
+
+        from courses.models import Course
+        course = Course.objects.select_related("owning_department__faculty").filter(pk=course_id).first()
+        if not course or not course.owning_department:
+            return False
+
+        if profile.level == "department" and profile.scope_department_id == course.owning_department_id:
+            return self._can_access(user, run.semester, "department", profile.scope_department_id, manage=False)
+        if profile.level == "faculty" and profile.scope_faculty_id == course.owning_department.faculty_id:
+            return self._can_access(user, run.semester, "faculty", profile.scope_faculty_id, manage=False)
+        return False
 
     @action(detail=False, methods=["get"], url_path="timetable")
     def timetable(self, request):
@@ -1318,6 +1347,7 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
         events = []
         for event in run.events or []:
             effective_event = dict(event)
+            effective_event["run_id"] = run.id
             original_date = str(event.get("date", ""))
             effective_event["original_date"] = original_date
             override = overrides.get((event.get("course_id"), original_date))
@@ -1497,8 +1527,6 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             return error
         if run.status != ExamOptimizerRun.Status.PUBLISHED:
             return Response({"detail": "Only published exam runs can have individual exams shifted."}, status=400)
-        if not self._can_access(request.user, run.semester, run.scope_type, run.scope_id, manage=True):
-            return Response({"detail": "Only the assigned exam officer or originating admin can shift exam events."}, status=403)
 
         course_id = request.data.get("course_id")
         original_date = request.data.get("original_date")
@@ -1518,6 +1546,9 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             course_id = int(course_id)
         except (TypeError, ValueError):
             return Response({"detail": "course_id must be an integer."}, status=400)
+
+        if not self._can_manage_exam_event(request.user, run, course_id):
+            return Response({"detail": "Only the assigned exam officer or originating admin can shift exam events."}, status=403)
 
         event = next(
             (ev for ev in (run.events or []) if ev.get("course_id") == course_id and ev.get("date") == str(original_date)),
@@ -1696,8 +1727,6 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             return error
         if run.status != ExamOptimizerRun.Status.PUBLISHED:
             return Response({"detail": "Only published exam runs can have individual exams cancelled."}, status=400)
-        if not self._can_access(request.user, run.semester, run.scope_type, run.scope_id, manage=True):
-            return Response({"detail": "Only the assigned exam officer or originating admin can cancel exam events."}, status=403)
 
         course_id = request.data.get("course_id")
         original_date = request.data.get("original_date")
@@ -1710,6 +1739,9 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             course_id = int(course_id)
         except (TypeError, ValueError):
             return Response({"detail": "course_id must be an integer."}, status=400)
+
+        if not self._can_manage_exam_event(request.user, run, course_id):
+            return Response({"detail": "Only the assigned exam officer or originating admin can cancel exam events."}, status=403)
 
         event = next(
             (ev for ev in (run.events or []) if ev.get("course_id") == course_id and ev.get("date") == str(original_date)),
