@@ -220,3 +220,19 @@ class AdminOfficerViewSet(BaseUserViewSet):
 
     def get_queryset(self):
         return get_user_scope_admin_officers(self.request.user).exclude(user=self.request.user)
+
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        updated = serializer.save()
+        if updated.pk is None:
+            return Response(
+                {
+                    "detail": "Exam officer dissolved back to lecturer.",
+                    "dissolved_to_lecturer": True,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(self.get_serializer(updated).data)

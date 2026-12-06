@@ -192,12 +192,20 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
         admin_profile = getattr(instance.user, "admin_profile", None)
-        data["is_exam_officer"] = bool(
+        is_dept_exam_officer = bool(
             admin_profile
             and admin_profile.is_exam_officer
             and admin_profile.level == "department"
             and admin_profile.scope_department_id == instance.department_id
         )
+        is_faculty_exam_officer = bool(
+            admin_profile
+            and admin_profile.is_exam_officer
+            and admin_profile.level == "faculty"
+            and instance.department
+            and admin_profile.scope_faculty_id == instance.department.faculty_id
+        )
+        data["is_exam_officer"] = is_dept_exam_officer or is_faculty_exam_officer
         if instance.department:
             data["department_id"] = instance.department.id
             data["department"] = instance.department.name
@@ -271,15 +279,50 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
         return attrs
 
     @staticmethod
-    def _sync_exam_officer(lecturer, is_exam_officer):
+    def _dissolve_department_exam_officer(admin_officer):
+        """
+        Dissolves a department exam officer's AdminOfficer profile back into
+        a regular LecturerStaff account in their department.
+        """
+        prev_user = admin_officer.user
+        dept = admin_officer.lecturer_department or admin_officer.scope_department
+        if dept:
+            LecturerStaff.objects.update_or_create(
+                user=prev_user,
+                defaults={
+                    "staff_id": admin_officer.staff_id,
+                    "full_name": admin_officer.full_name,
+                    "department": dept,
+                    "email": admin_officer.email,
+                },
+            )
+        if prev_user.role != User.Role.LECTURER:
+            prev_user.role = User.Role.LECTURER
+            prev_user.save(update_fields=["role"])
+        admin_officer.delete()
+
+    @classmethod
+    def _dissolve_other_department_exam_officers(cls, department, exclude_user=None):
+        if not department:
+            return
+        qs = AdminOfficer.objects.filter(
+            level=AdminOfficer.Level.DEPARTMENT,
+            scope_department=department,
+            is_exam_officer=True,
+        ).select_related("user")
+        if exclude_user is not None:
+            qs = qs.exclude(user=exclude_user)
+        for prev_admin in qs:
+            cls._dissolve_department_exam_officer(prev_admin)
+
+    @classmethod
+    def _sync_exam_officer(cls, lecturer, is_exam_officer):
         user = lecturer.user
         admin_profile = getattr(user, "admin_profile", None)
         if is_exam_officer:
-            AdminOfficer.objects.filter(
-                level=AdminOfficer.Level.DEPARTMENT,
-                scope_department=lecturer.department,
-                is_exam_officer=True,
-            ).exclude(user=user).update(is_exam_officer=False)
+            cls._dissolve_other_department_exam_officers(
+                lecturer.department, exclude_user=user
+            )
 
             if admin_profile is None:
                 admin_profile = AdminOfficer(user=user)
@@ -302,8 +345,7 @@ class LecturerProfileSerializer(serializers.ModelSerializer):
             and admin_profile.level == AdminOfficer.Level.DEPARTMENT
             and admin_profile.is_exam_officer
         ):
-            admin_profile.is_exam_officer = False
-            admin_profile.save(update_fields=["is_exam_officer"])
+            cls._dissolve_department_exam_officer(admin_profile)
 
     @transaction.atomic
     def create(self, validated_data):
@@ -534,6 +576,20 @@ class AdminProfileSerializer(serializers.ModelSerializer):
                 "is_exam_officer": "Exam officers can only be assigned to a department or faculty. School-level exam management remains with the school administrator."
             })
 
+        # A department exam officer created/managed by a department admin is always a lecturer
+        if (
+            is_exam_officer
+            and target_level == AdminOfficer.Level.DEPARTMENT
+            and request
+            and request.user
+            and request.user.is_authenticated
+            and hasattr(request.user, "admin_profile")
+            and request.user.admin_profile.level == AdminOfficer.Level.DEPARTMENT
+        ):
+            attrs["is_lecturer"] = True
+            if target_dept:
+                attrs["lecturer_department"] = target_dept
+
         return attrs
 
     @transaction.atomic
@@ -552,11 +608,9 @@ class AdminProfileSerializer(serializers.ModelSerializer):
             user.save()
 
         if validated_data.get("is_exam_officer") and validated_data.get("level") == AdminOfficer.Level.DEPARTMENT:
-            AdminOfficer.objects.filter(
-                level=AdminOfficer.Level.DEPARTMENT,
-                scope_department=validated_data.get("scope_department"),
-                is_exam_officer=True,
-            ).update(is_exam_officer=False)
+            LecturerProfileSerializer._dissolve_other_department_exam_officers(
+                validated_data.get("scope_department"), exclude_user=user
+            )
 
         admin_officer = AdminOfficer.objects.create(user=user, **validated_data)
 
@@ -581,17 +635,25 @@ class AdminProfileSerializer(serializers.ModelSerializer):
             instance.user.identifier = staff_id.strip().upper()
             instance.user.save()
 
+        was_exam_officer = instance.is_exam_officer
         is_exam_officer = validated_data.get("is_exam_officer", instance.is_exam_officer)
         target_level = validated_data.get("level", instance.level)
         target_department = validated_data.get("scope_department", instance.scope_department)
         if is_exam_officer and target_level == AdminOfficer.Level.DEPARTMENT and target_department:
-            AdminOfficer.objects.filter(
-                level=AdminOfficer.Level.DEPARTMENT,
-                scope_department=target_department,
-                is_exam_officer=True,
-            ).exclude(pk=instance.pk).update(is_exam_officer=False)
+            LecturerProfileSerializer._dissolve_other_department_exam_officers(
+                target_department, exclude_user=instance.user
+            )
 
         admin_officer = super().update(instance, validated_data)
+
+        if (
+            was_exam_officer
+            and not admin_officer.is_exam_officer
+            and admin_officer.level == AdminOfficer.Level.DEPARTMENT
+            and admin_officer.is_lecturer
+        ):
+            LecturerProfileSerializer._dissolve_department_exam_officer(admin_officer)
+            return admin_officer
 
         # Synchronize LecturerStaff
         if admin_officer.is_lecturer and admin_officer.lecturer_department:
