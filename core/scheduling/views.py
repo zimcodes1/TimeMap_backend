@@ -1402,10 +1402,65 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
             "published_by_name": _user_name(run.published_by),
         }
 
+    def _can_access_run(self, user, run):
+        """
+        Returns True if the user can access the run either directly (their scope
+        matches the run scope) OR indirectly (they are an exam officer / in-scope
+        admin for a department/faculty that is a child of the run's scope).
+        This is needed because faculty/school-wide runs contain courses that
+        department-level exam officers are responsible for.
+        """
+        if self._can_access(user, run.semester, run.scope_type, run.scope_id):
+            return True
+
+        profile = getattr(user, "admin_profile", None)
+        if not profile or user.role != "admin":
+            return False
+
+        # Allow a department exam officer (or fallback dept admin) to access a
+        # faculty- or school-scoped run that covers their department.
+        if profile.level == "department" and profile.scope_department_id:
+            if run.scope_type == "faculty":
+                from hierarchy.models import Department
+                dept = Department.objects.filter(
+                    pk=profile.scope_department_id,
+                    faculty_id=run.scope_id,
+                ).first()
+                if dept:
+                    return self._can_access(
+                        user, run.semester, "department", profile.scope_department_id, role_only=True
+                    )
+            elif run.scope_type == "school":
+                from hierarchy.models import Department
+                dept = Department.objects.filter(
+                    pk=profile.scope_department_id,
+                    faculty__school_id=run.scope_id,
+                ).first()
+                if dept:
+                    return self._can_access(
+                        user, run.semester, "department", profile.scope_department_id, role_only=True
+                    )
+
+        # Allow a faculty exam officer (or fallback faculty admin) to access a
+        # school-scoped run that covers their faculty.
+        if profile.level == "faculty" and profile.scope_faculty_id:
+            if run.scope_type == "school":
+                from hierarchy.models import Faculty
+                fac = Faculty.objects.filter(
+                    pk=profile.scope_faculty_id,
+                    school_id=run.scope_id,
+                ).first()
+                if fac:
+                    return self._can_access(
+                        user, run.semester, "faculty", profile.scope_faculty_id, role_only=True
+                    )
+
+        return False
+
     def _get_run(self, request, run_id):
         run = ExamOptimizerRun.objects.select_related("semester__session__school", "created_by", "approved_by", "published_by").filter(pk=run_id).first()
         if not run: return None, Response({"detail": "Exam optimizer run not found."}, status=404)
-        if not self._can_access(request.user, run.semester, run.scope_type, run.scope_id):
+        if not self._can_access_run(request.user, run):
             return None, Response({"detail": "You do not have access to this exam optimizer run."}, status=403)
         return run, None
 
@@ -1417,8 +1472,27 @@ class ExamOptimizerViewSet(viewsets.ViewSet):
         profile = getattr(request.user, "admin_profile", None)
         if not (request.user.is_superuser or (request.user.is_staff and not profile)):
             if profile and profile.level == "school": qs = qs.filter(semester__session__school_id=profile.scope_school_id)
-            elif profile and profile.level == "faculty": qs = qs.filter(scope_type="faculty", scope_id=profile.scope_faculty_id)
-            elif profile and profile.level == "department": qs = qs.filter(scope_type="department", scope_id=profile.scope_department_id)
+            elif profile and profile.level == "faculty":
+                # Faculty exam officers see their faculty run AND any school-wide run for their school
+                from hierarchy.models import Faculty
+                fac = Faculty.objects.filter(pk=profile.scope_faculty_id).select_related("school").first()
+                school_id = fac.school_id if fac else None
+                q = Q(scope_type="faculty", scope_id=profile.scope_faculty_id)
+                if school_id:
+                    q |= Q(scope_type="school", scope_id=school_id)
+                qs = qs.filter(q)
+            elif profile and profile.level == "department":
+                # Department exam officers see their dept run, their faculty run, and school-wide run
+                from hierarchy.models import Department
+                dept = Department.objects.filter(pk=profile.scope_department_id).select_related("faculty__school").first()
+                faculty_id = dept.faculty_id if dept else None
+                school_id = dept.faculty.school_id if dept and dept.faculty else None
+                q = Q(scope_type="department", scope_id=profile.scope_department_id)
+                if faculty_id:
+                    q |= Q(scope_type="faculty", scope_id=faculty_id)
+                if school_id:
+                    q |= Q(scope_type="school", scope_id=school_id)
+                qs = qs.filter(q)
             else: return Response({"detail": "Administrative exam access is required."}, status=403)
         return Response([self._serialize_run(run) for run in qs[:50]])
 
